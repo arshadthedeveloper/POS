@@ -1,0 +1,82 @@
+name: ci-backend
+
+on:
+  pull_request:
+    paths: ['backend/**', '.github/workflows/ci-backend.yml']
+  push:
+    branches: [main]
+    paths: ['backend/**', '.github/workflows/ci-backend.yml']
+
+concurrency:
+  group: ci-backend-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: mypos_landlord
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -uroot -proot"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+      redis:
+        image: redis:7
+        ports: ['6379:6379']
+        options: --health-cmd="redis-cli ping" --health-interval=5s --health-retries=20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: pdo_mysql, mbstring, intl, redis, bcmath, gd
+          coverage: pcov
+          tools: composer:v2
+
+      - name: Cache composer
+        uses: actions/cache@v4
+        with:
+          path: backend/vendor
+          key: composer-${{ runner.os }}-${{ hashFiles('backend/composer.lock') }}
+
+      - name: Install
+        run: composer install --no-interaction --prefer-dist --no-progress
+        working-directory: backend
+
+      - name: Create tenant DB
+        run: mysql -h127.0.0.1 -P3306 -uroot -proot -e "CREATE DATABASE IF NOT EXISTS mypos_tenant;"
+
+      - name: Configure env
+        run: |
+          cp .env.example .env
+          php artisan key:generate
+          sed -i 's/DB_LANDLORD_PASSWORD=secret/DB_LANDLORD_PASSWORD=root/' .env
+          sed -i 's/DB_TENANT_PASSWORD=secret/DB_TENANT_PASSWORD=root/' .env
+          sed -i 's/DB_LANDLORD_USERNAME=mypos/DB_LANDLORD_USERNAME=root/' .env
+          sed -i 's/DB_TENANT_USERNAME=mypos/DB_TENANT_USERNAME=root/' .env
+        working-directory: backend
+
+      - name: Lint
+        run: vendor/bin/pint --test
+        working-directory: backend
+
+      - name: Static analysis
+        run: vendor/bin/phpstan analyse --memory-limit=1G
+        working-directory: backend
+        continue-on-error: true   # tighten once Phase 0 lands
+
+      - name: Migrate
+        run: |
+          php artisan migrate --path=database/migrations/landlord --database=landlord --force
+          php artisan migrate --path=database/migrations/tenant   --database=tenant   --force
+        working-directory: backend
+
+      - name: Test
+        run: vendor/bin/pest --colors=always --coverage --min=0
+        working-directory: backend

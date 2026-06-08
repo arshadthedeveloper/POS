@@ -1,0 +1,64 @@
+name: deploy-prod
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      AWS_REGION: us-east-1
+      ECR_REPOSITORY: mypos-backend
+      ECS_CLUSTER: mypos-prod
+      ECS_API_SERVICE: api
+      ECS_WORKERS_SERVICE: workers
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_PROD }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # Promote the same image digest that was deployed to staging from the commit
+      # this tag points at. Reject if not found.
+      - name: Resolve staging image digest
+        run: |
+          DIGEST=$(aws ecr describe-images \
+            --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag=${{ github.sha }} \
+            --query 'imageDetails[0].imageDigest' --output text)
+          echo "IMAGE_DIGEST=$DIGEST" >> "$GITHUB_ENV"
+
+      - name: Trigger CodeDeploy blue/green
+        run: |
+          aws deploy create-deployment \
+            --application-name mypos-prod-api \
+            --deployment-group-name api \
+            --revision "{\"revisionType\":\"AppSpecContent\",\"appSpecContent\":{\"content\":\"$(cat infrastructure/deploy/appspec-api.yaml | sed s,IMAGE_DIGEST,$IMAGE_DIGEST,)\"}}"
+
+      - name: Migrate
+        run: |
+          aws ecs run-task --cluster "$ECS_CLUSTER" \
+            --launch-type FARGATE \
+            --task-definition mypos-migrate \
+            --network-configuration "awsvpcConfiguration={subnets=${{ secrets.PRIVATE_SUBNETS_PROD }},securityGroups=${{ secrets.APP_SG_PROD }},assignPublicIp=DISABLED}" \
+            --overrides '{"containerOverrides":[{"name":"app","command":["php","artisan","migrate","--force"]}]}'
+
+      - name: Smoke + synthetic
+        run: |
+          curl -fsS https://api.mypos.com/healthz
