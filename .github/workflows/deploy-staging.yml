@@ -1,0 +1,80 @@
+name: deploy-staging
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment: staging
+    env:
+      AWS_REGION: us-east-1
+      ECR_REPOSITORY: mypos-backend
+      ECS_CLUSTER: mypos-staging
+      ECS_API_SERVICE: api
+      ECS_WORKERS_SERVICE: workers
+      S3_ADMIN_BUCKET: mypos-admin-staging
+      CF_DISTRIBUTION_ID: ${{ secrets.CF_DISTRIBUTION_ID_STAGING }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_STAGING }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build & push backend image
+        run: |
+          IMAGE="${{ steps.ecr.outputs.registry }}/${ECR_REPOSITORY}:${{ github.sha }}"
+          docker build -t "$IMAGE" -f infrastructure/docker/php/Dockerfile backend
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: Build admin SPA
+        uses: actions/setup-node@v4
+        with: { node-version: '20', cache: 'npm', cache-dependency-path: admin/package-lock.json }
+      - run: npm ci && npm run build
+        working-directory: admin
+
+      - name: Sync admin to S3
+        run: |
+          aws s3 sync admin/dist "s3://${S3_ADMIN_BUCKET}/" --delete
+          aws cloudfront create-invalidation --distribution-id "$CF_DISTRIBUTION_ID" --paths "/*"
+
+      - name: Run DB migrations as one-off ECS task
+        run: |
+          aws ecs run-task \
+            --cluster "$ECS_CLUSTER" \
+            --launch-type FARGATE \
+            --task-definition mypos-migrate \
+            --network-configuration "awsvpcConfiguration={subnets=${{ secrets.PRIVATE_SUBNETS_STAGING }},securityGroups=${{ secrets.APP_SG_STAGING }},assignPublicIp=DISABLED}" \
+            --overrides '{"containerOverrides":[{"name":"app","command":["php","artisan","migrate","--force"]}]}'
+
+      - name: Update API service
+        run: |
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_API_SERVICE" --force-new-deployment
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_WORKERS_SERVICE" --force-new-deployment
+
+      - name: Wait for steady state
+        run: aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_API_SERVICE" "$ECS_WORKERS_SERVICE"
+
+      - name: Smoke test
+        run: |
+          for i in 1 2 3 4 5; do
+            curl -fsS https://api.staging.mypos.com/healthz && exit 0
+            sleep 5
+          done
+          exit 1
